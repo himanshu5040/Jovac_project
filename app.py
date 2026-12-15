@@ -5,6 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from sdv.metadata import Metadata
+from sdmetrics.reports import QualityReport
 from sdv.single_table import CTGANSynthesizer, TVAESynthesizer
 
 
@@ -531,3 +532,106 @@ if (
 
     else:
         st.info("No common numeric columns available.")
+
+
+# --------------------------------------------------
+# 7. ADVANCED SDMETRICS QUALITY REPORT
+# --------------------------------------------------
+
+if (
+    st.session_state.real_data is not None
+    and st.session_state.synthetic_data is not None
+):
+
+    st.header("7. Advanced SDMetrics Quality Report")
+
+    st.write(
+        "Evaluate synthetic data quality using "
+        "official SDMetrics statistical metrics."
+    )
+
+    if st.button("Generate Advanced Quality Report"):
+
+        try:
+            with st.spinner("Preparing metadata and evaluating quality..."):
+
+                real_df = prepare_training_data(
+                    st.session_state.real_data
+                )
+
+                synthetic_df = st.session_state.synthetic_data.copy()
+
+                # Detect metadata
+                metadata_obj = Metadata.detect_from_dataframes(
+                    {"adult": real_df}
+                )
+
+                # Extract single-table metadata
+                metadata_dict = metadata_obj.to_dict()
+                table_metadata = metadata_dict["tables"]["adult"]
+
+                # Generate actual SDMetrics report
+                report = QualityReport()
+
+                report.generate(
+                    real_data=real_df,
+                    synthetic_data=synthetic_df,
+                    metadata=table_metadata,
+                    verbose=False
+                )
+
+            # Overall quality score
+            overall_score = report.get_score()
+
+            st.success("Advanced Quality Report generated!")
+
+            st.metric(
+                "Overall Quality Score",
+                f"{overall_score * 100:.2f}%"
+            )
+
+            # Individual property scores
+            shapes_details = report.get_details("Column Shapes")
+            trends_details = report.get_details("Column Pair Trends")
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+                st.subheader("Column Shapes")
+                st.dataframe(
+                    shapes_details,
+                    use_container_width=True
+                )
+
+            with col2:
+                st.subheader("Column Pair Trends")
+                st.dataframe(
+                    trends_details,
+                    use_container_width=True
+                )
+
+            # Visualizations
+            st.subheader("Quality Visualizations")
+
+            shapes_plot = report.get_visualization(
+                "Column Shapes"
+            )
+
+            trends_plot = report.get_visualization(
+                "Column Pair Trends"
+            )
+
+            st.plotly_chart(
+                shapes_plot,
+                use_container_width=True
+            )
+
+            st.plotly_chart(
+                trends_plot,
+                use_container_width=True
+            )
+
+        except Exception as error:
+            st.error(f"Quality Report Error: {error}")
+            st.exception(error)
+
