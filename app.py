@@ -457,3 +457,77 @@ else:
     st.info(
         "Please upload a CSV file to get started."
     )
+
+# --------------------------------------------------
+# 6. DATA QUALITY EVALUATION
+# --------------------------------------------------
+
+if (
+    st.session_state.real_data is not None
+    and st.session_state.synthetic_data is not None
+):
+
+    st.header("6. Data Quality Evaluation")
+
+    real_df = st.session_state.real_data
+    synthetic_df = st.session_state.synthetic_data
+
+    # Missing values
+    real_missing = int(real_df.isnull().sum().sum())
+    synthetic_missing = int(synthetic_df.isnull().sum().sum())
+
+    # Duplicate rows
+    real_duplicates = int(real_df.duplicated().sum())
+    synthetic_duplicates = int(synthetic_df.duplicated().sum())
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.subheader("Real Data")
+        st.metric("Missing Values", real_missing)
+        st.metric("Duplicate Rows", real_duplicates)
+
+    with col2:
+        st.subheader("Synthetic Data")
+        st.metric("Missing Values", synthetic_missing)
+        st.metric("Duplicate Rows", synthetic_duplicates)
+
+    # Numeric statistical comparison
+    numeric_columns = [
+        col for col in real_df.columns
+        if col in synthetic_df.columns
+        and pd.api.types.is_numeric_dtype(real_df[col])
+        and pd.api.types.is_numeric_dtype(synthetic_df[col])
+    ]
+
+    if numeric_columns:
+
+        st.subheader("Numerical Distribution Comparison")
+
+        comparison_rows = []
+
+        for column in numeric_columns:
+
+            real_mean = pd.to_numeric(
+                real_df[column], errors="coerce"
+            ).mean()
+
+            synthetic_mean = pd.to_numeric(
+                synthetic_df[column], errors="coerce"
+            ).mean()
+
+            comparison_rows.append({
+                "Column": column,
+                "Real Mean": real_mean,
+                "Synthetic Mean": synthetic_mean,
+                "Mean Difference": abs(
+                    real_mean - synthetic_mean
+                ) if pd.notna(real_mean) and pd.notna(synthetic_mean) else np.nan
+            })
+
+        quality_df = pd.DataFrame(comparison_rows)
+
+        st.dataframe(quality_df, use_container_width=True)
+
+    else:
+        st.info("No common numeric columns available.")
