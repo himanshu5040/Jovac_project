@@ -1,14 +1,16 @@
 
 import streamlit as st
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
-import hashlib
 
 from sdv.metadata import Metadata
 from sdv.single_table import CTGANSynthesizer, TVAESynthesizer
 
 
-# ---------------- PAGE CONFIG ----------------
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="Synthetic Data Generator",
@@ -18,313 +20,440 @@ st.set_page_config(
 
 st.title("Synthetic Tabular Data Generator")
 st.write(
-    "Generate realistic synthetic tabular data using CTGAN and TVAE models."
+    "Generate realistic synthetic tabular data "
+    "using CTGAN and TVAE models."
 )
 
 
-# ---------------- FILE UPLOAD ----------------
+# --------------------------------------------------
+# HELPER FUNCTIONS
+# --------------------------------------------------
+
+def prepare_training_data(data):
+
+    df = data.copy()
+
+    # Clean column names
+    df.columns = [
+        str(col).strip() if str(col).strip() else f"column_{i}"
+        for i, col in enumerate(df.columns)
+    ]
+
+    # Remove duplicate columns
+    df = df.loc[:, ~df.columns.duplicated()]
+
+    # Remove completely empty rows and columns
+    df = df.dropna(axis=0, how="all")
+    df = df.dropna(axis=1, how="all")
+
+    if df.empty:
+        raise ValueError("Dataset has no usable data.")
+
+    # Handle infinite values
+    df = df.replace([np.inf, -np.inf], np.nan)
+
+    # Handle missing values
+    for column in df.columns:
+
+        if pd.api.types.is_numeric_dtype(df[column]):
+
+            median_value = df[column].median()
+
+            if pd.isna(median_value):
+                df[column] = df[column].fillna(0)
+            else:
+                df[column] = df[column].fillna(median_value)
+
+        else:
+
+            mode_values = df[column].mode(dropna=True)
+
+            if not mode_values.empty:
+                fill_value = mode_values.iloc[0]
+            else:
+                fill_value = "Missing"
+
+            df[column] = df[column].fillna(fill_value)
+
+    # Convert categorical columns to object
+    for column in df.columns:
+
+        if isinstance(df[column].dtype, pd.CategoricalDtype):
+            df[column] = df[column].astype(str)
+
+    return df
+
+
+def create_synthesizer(model_name, metadata, epochs):
+
+    if model_name == "CTGAN":
+
+        return CTGANSynthesizer(
+            metadata,
+            epochs=epochs,
+            verbose=False
+        )
+
+    return TVAESynthesizer(
+        metadata,
+        epochs=epochs,
+        verbose=False
+    )
+
+
+# --------------------------------------------------
+# SESSION STATE
+# --------------------------------------------------
+
+if "real_data" not in st.session_state:
+    st.session_state.real_data = None
+
+if "synthetic_data" not in st.session_state:
+    st.session_state.synthetic_data = None
+
+if "selected_model" not in st.session_state:
+    st.session_state.selected_model = None
+
+
+# --------------------------------------------------
+# 1. DATASET UPLOAD
+# --------------------------------------------------
+
+st.header("1. Upload Dataset")
 
 uploaded_file = st.file_uploader(
-    "Upload your CSV dataset",
+    "Upload your CSV file",
     type=["csv"]
 )
 
 if uploaded_file is not None:
 
     try:
-        file_bytes = uploaded_file.getvalue()
-        file_hash = hashlib.md5(file_bytes).hexdigest()
 
-        df = pd.read_csv(uploaded_file)
+        uploaded_data = pd.read_csv(uploaded_file)
 
-        if df.empty:
-            st.error("The uploaded dataset is empty.")
-            st.stop()
+        if uploaded_data.empty:
+            st.error("Uploaded CSV file is empty.")
 
-        if len(df.columns) < 1:
-            st.error("Dataset has no columns.")
-            st.stop()
+        else:
 
-        # Clear old generated data when a new file is uploaded
-        if st.session_state.get("file_hash") != file_hash:
-            st.session_state["file_hash"] = file_hash
-            st.session_state.pop("synthetic_data", None)
+            st.session_state.real_data = uploaded_data
+            st.session_state.synthetic_data = None
 
-        st.success("Dataset uploaded successfully!")
-
-        # ---------------- DATA OVERVIEW ----------------
-
-        st.header("1. Dataset Overview")
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric("Total Rows", df.shape[0])
-        col2.metric("Total Columns", df.shape[1])
-        col3.metric(
-            "Missing Values",
-            int(df.isnull().sum().sum())
-        )
-
-        st.subheader("Dataset Preview")
-        st.dataframe(df.head(10), use_container_width=True)
-
-        # ---------------- DATA ANALYSIS ----------------
-
-        st.header("2. Dataset Analysis")
-
-        st.subheader("Column Information")
-
-        info_df = pd.DataFrame({
-            "Column": df.columns,
-            "Data Type": df.dtypes.astype(str).values,
-            "Missing Values": df.isnull().sum().values,
-            "Unique Values": df.nunique().values
-        })
-
-        st.dataframe(info_df, use_container_width=True)
-
-        st.subheader("Statistical Summary")
-        st.dataframe(
-            df.describe(include="all").T,
-            use_container_width=True
-        )
-
-        st.subheader("Missing Values Analysis")
-
-        missing_df = df.isnull().sum().reset_index()
-        missing_df.columns = ["Column", "Missing Values"]
-
-        st.bar_chart(
-            missing_df.set_index("Column")
-        )
-
-        # ---------------- DATA PREPARATION ----------------
-
-        st.header("3. Synthetic Data Generation")
-
-        st.write(
-            "Select a model and configure the number of rows "
-            "and training epochs."
-        )
-
-        model_name = st.selectbox(
-            "Select Model",
-            ["CTGAN", "TVAE"]
-        )
-
-        number_of_rows = st.number_input(
-            "Number of Synthetic Rows",
-            min_value=10,
-            max_value=100000,
-            value=1000,
-            step=100
-        )
-
-        epochs = st.slider(
-            "Training Epochs",
-            min_value=10,
-            max_value=500,
-            value=100,
-            step=10
-        )
-
-        if st.button("Train Model and Generate Data"):
-
-            try:
-                with st.spinner("Preparing dataset and training model..."):
-
-                    training_df = df.copy()
-
-                    # Remove completely empty columns
-                    empty_columns = training_df.columns[
-                        training_df.isnull().all()
-                    ]
-
-                    training_df = training_df.drop(
-                        columns=empty_columns
-                    )
-
-                    if training_df.empty:
-                        st.error("No usable columns found.")
-                        st.stop()
-
-                    # Fill missing values
-                    for column in training_df.columns:
-
-                        if training_df[column].dtype == "object":
-                            training_df[column] = (
-                                training_df[column].fillna("Unknown")
-                            )
-
-                        else:
-                            median_value = training_df[column].median()
-
-                            if pd.isna(median_value):
-                                training_df[column] = (
-                                    training_df[column].fillna(0)
-                                )
-                            else:
-                                training_df[column] = (
-                                    training_df[column].fillna(median_value)
-                                )
-
-                    # Create metadata
-                    metadata = Metadata.detect_from_dataframe(training_df)
-
-                    # Select model
-                    if model_name == "CTGAN":
-
-                        synthesizer = CTGANSynthesizer(
-                            metadata,
-                            epochs=epochs,
-                            verbose=False
-                        )
-
-                    else:
-
-                        synthesizer = TVAESynthesizer(
-                            metadata,
-                            epochs=epochs,
-                            verbose=False
-                        )
-
-                    # Train model
-                    synthesizer.fit(training_df)
-
-                    # Generate synthetic dataset
-                    synthetic_df = synthesizer.sample(
-                        num_rows=int(number_of_rows)
-                    )
-
-                    st.session_state["synthetic_data"] = synthetic_df
-
-                st.success(
-                    f"{model_name} model trained successfully!"
-                )
-
-            except Exception as error:
-                st.error(f"Generation Error: {error}")
-
-        # ---------------- GENERATED DATA ----------------
-
-        if "synthetic_data" in st.session_state:
-
-            synthetic_df = st.session_state["synthetic_data"]
-
-            st.header("4. Generated Synthetic Dataset")
-
-            st.metric(
-                "Generated Rows",
-                len(synthetic_df)
-            )
-
-            st.dataframe(
-                synthetic_df.head(20),
-                use_container_width=True
-            )
-
-            # ---------------- COMPARISON ----------------
-
-            st.header("5. Real vs Synthetic Comparison")
-
-            common_columns = [
-                col for col in df.columns
-                if col in synthetic_df.columns
-            ]
-
-            selected_column = st.selectbox(
-                "Select Column for Comparison",
-                common_columns
-            )
-
-            fig, ax = plt.subplots(figsize=(9, 4))
-
-            if (
-                pd.api.types.is_numeric_dtype(df[selected_column])
-                and pd.api.types.is_numeric_dtype(
-                    synthetic_df[selected_column]
-                )
-            ):
-
-                ax.hist(
-                    df[selected_column].dropna(),
-                    bins=30,
-                    alpha=0.5,
-                    label="Real Data"
-                )
-
-                ax.hist(
-                    synthetic_df[selected_column].dropna(),
-                    bins=30,
-                    alpha=0.5,
-                    label="Synthetic Data"
-                )
-
-                ax.set_xlabel(selected_column)
-                ax.set_ylabel("Frequency")
-                ax.legend()
-
-            else:
-
-                real_counts = (
-                    df[selected_column]
-                    .astype(str)
-                    .value_counts()
-                    .head(10)
-                )
-
-                synthetic_counts = (
-                    synthetic_df[selected_column]
-                    .astype(str)
-                    .value_counts()
-                    .head(10)
-                )
-
-                comparison = pd.DataFrame({
-                    "Real Data": real_counts,
-                    "Synthetic Data": synthetic_counts
-                }).fillna(0)
-
-                comparison.plot(
-                    kind="bar",
-                    ax=ax
-                )
-
-                ax.set_ylabel("Count")
-                ax.legend()
-
-            st.pyplot(fig)
-            plt.close(fig)
-
-            # ---------------- DOWNLOAD ----------------
-
-            st.header("6. Download Synthetic Data")
-
-            csv_data = synthetic_df.to_csv(
-                index=False
-            ).encode("utf-8")
-
-            st.download_button(
-                label="Download Synthetic CSV",
-                data=csv_data,
-                file_name="synthetic_data.csv",
-                mime="text/csv"
-            )
+            st.success("Dataset uploaded successfully!")
 
     except Exception as error:
-        st.error(f"Dataset Error: {error}")
+
+        st.error(f"CSV Upload Error: {error}")
+
+
+# --------------------------------------------------
+# 2. DATASET ANALYSIS
+# --------------------------------------------------
+
+if st.session_state.real_data is not None:
+
+    data = st.session_state.real_data
+
+    st.header("2. Dataset Analysis")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Total Rows", data.shape[0])
+    col2.metric("Total Columns", data.shape[1])
+    col3.metric("Missing Values", int(data.isnull().sum().sum()))
+    col4.metric("Duplicate Rows", int(data.duplicated().sum()))
+
+    st.subheader("Dataset Preview")
+
+    st.dataframe(
+        data.head(10),
+        use_container_width=True
+    )
+
+    st.subheader("Column Data Types")
+
+    dtype_df = pd.DataFrame({
+        "Column": data.columns,
+        "Data Type": data.dtypes.astype(str).values,
+        "Missing Values": data.isnull().sum().values
+    })
+
+    st.dataframe(
+        dtype_df,
+        use_container_width=True
+    )
+
+    st.subheader("Statistical Summary")
+
+    st.dataframe(
+        data.describe(include="all").T,
+        use_container_width=True
+    )
+
+    st.subheader("Missing Values Analysis")
+
+    missing_data = data.isnull().sum()
+
+    missing_data = missing_data[missing_data > 0]
+
+    if not missing_data.empty:
+
+        st.bar_chart(missing_data)
+
+    else:
+
+        st.success("No missing values found.")
+
+
+    # --------------------------------------------------
+    # 3. SYNTHETIC DATA GENERATION
+    # --------------------------------------------------
+
+    st.header("3. Synthetic Data Generation")
+
+    st.write(
+        "Select a model and configure the number "
+        "of synthetic rows and training epochs."
+    )
+
+    model_name = st.selectbox(
+        "Select Model",
+        ["CTGAN", "TVAE"]
+    )
+
+    number_of_rows = st.number_input(
+        "Number of Synthetic Rows",
+        min_value=10,
+        max_value=100000,
+        value=1000,
+        step=100
+    )
+
+    epochs = st.slider(
+        "Training Epochs",
+        min_value=10,
+        max_value=300,
+        value=80,
+        step=10
+    )
+
+    if st.button(
+        "Train Model and Generate Data",
+        type="primary"
+    ):
+
+        try:
+
+            with st.spinner(
+                "Preparing dataset and detecting metadata..."
+            ):
+
+                training_df = prepare_training_data(data)
+
+                # SDV 2.2.0 metadata detection.
+                # One table is supplied as a dictionary.
+
+                metadata = Metadata.detect_from_dataframes(
+                    {"adult": training_df}
+                )
+
+            with st.spinner(
+                f"Training {model_name} model..."
+            ):
+
+                synthesizer = create_synthesizer(
+                    model_name,
+                    metadata,
+                    epochs
+                )
+
+                # Fit using the one-table dictionary
+                synthesizer.fit(
+                    {"adult": training_df}
+                )
+
+            with st.spinner("Generating synthetic data..."):
+
+                synthetic_data = synthesizer.sample(
+                    num_rows=int(number_of_rows)
+                )
+
+                # Handle dictionary output if returned
+                if isinstance(synthetic_data, dict):
+                    synthetic_data = synthetic_data["adult"]
+
+                if not isinstance(synthetic_data, pd.DataFrame):
+                    raise TypeError(
+                        "Model did not return a pandas DataFrame."
+                    )
+
+            st.session_state.synthetic_data = synthetic_data
+            st.session_state.selected_model = model_name
+
+            st.success(
+                f"{model_name} training and data generation completed!"
+            )
+
+        except Exception as error:
+
+            st.error(f"Generation Error: {error}")
+            st.exception(error)
+
+
+# --------------------------------------------------
+# 4. GENERATED DATA
+# --------------------------------------------------
+
+if st.session_state.synthetic_data is not None:
+
+    synthetic_data = st.session_state.synthetic_data
+
+    st.header("4. Generated Synthetic Data")
+
+    st.success(
+        f"Generated {len(synthetic_data)} synthetic rows "
+        f"using {st.session_state.selected_model}."
+    )
+
+    st.subheader("Synthetic Data Preview")
+
+    st.dataframe(
+        synthetic_data.head(10),
+        use_container_width=True
+    )
+
+    col1, col2 = st.columns(2)
+
+    col1.metric(
+        "Synthetic Rows",
+        synthetic_data.shape[0]
+    )
+
+    col2.metric(
+        "Synthetic Columns",
+        synthetic_data.shape[1]
+    )
+
+    # CSV download
+    csv_data = synthetic_data.to_csv(
+        index=False
+    ).encode("utf-8")
+
+    st.download_button(
+        label="Download Synthetic CSV",
+        data=csv_data,
+        file_name="synthetic_data.csv",
+        mime="text/csv"
+    )
+
+
+    # --------------------------------------------------
+    # 5. REAL VS SYNTHETIC COMPARISON
+    # --------------------------------------------------
+
+    st.header("5. Real vs Synthetic Data Comparison")
+
+    real_data = st.session_state.real_data
+
+    common_columns = [
+        col for col in real_data.columns
+        if col in synthetic_data.columns
+    ]
+
+    if common_columns:
+
+        selected_column = st.selectbox(
+            "Select Column for Comparison",
+            common_columns
+        )
+
+        st.subheader(
+            f"Comparison: {selected_column}"
+        )
+
+        fig, ax = plt.subplots(figsize=(9, 4))
+
+        if (
+            pd.api.types.is_numeric_dtype(real_data[selected_column])
+            and
+            pd.api.types.is_numeric_dtype(
+                synthetic_data[selected_column]
+            )
+        ):
+
+            ax.hist(
+                pd.to_numeric(
+                    real_data[selected_column],
+                    errors="coerce"
+                ).dropna(),
+                bins=30,
+                alpha=0.6,
+                label="Real Data"
+            )
+
+            ax.hist(
+                pd.to_numeric(
+                    synthetic_data[selected_column],
+                    errors="coerce"
+                ).dropna(),
+                bins=30,
+                alpha=0.6,
+                label="Synthetic Data"
+            )
+
+            ax.set_xlabel(selected_column)
+            ax.set_ylabel("Frequency")
+
+        else:
+
+            real_counts = (
+                real_data[selected_column]
+                .astype(str)
+                .value_counts()
+                .head(10)
+            )
+
+            synthetic_counts = (
+                synthetic_data[selected_column]
+                .astype(str)
+                .value_counts()
+                .head(10)
+            )
+
+            comparison = pd.DataFrame({
+                "Real Data": real_counts,
+                "Synthetic Data": synthetic_counts
+            }).fillna(0)
+
+            comparison.plot(
+                kind="bar",
+                ax=ax
+            )
+
+            ax.set_ylabel("Count")
+
+        ax.legend()
+        plt.xticks(rotation=45)
+        plt.tight_layout()
+
+        st.pyplot(fig)
+
+        plt.close(fig)
+
+    else:
+
+        st.warning(
+            "No common columns available for comparison."
+        )
+
+
+# --------------------------------------------------
+# EMPTY STATE
+# --------------------------------------------------
 
 else:
 
-    st.info("Please upload a CSV file to get started.")
-
-    st.subheader("Project Features")
-
-    st.write("- CSV Dataset Upload")
-    st.write("- Dataset Analysis")
-    st.write("- Missing Value Analysis")
-    st.write("- CTGAN Model")
-    st.write("- TVAE Model")
-    st.write("- Synthetic Data Generation")
-    st.write("- Real vs Synthetic Comparison")
-    st.write("- CSV Download")
+    st.info(
+        "Please upload a CSV file to get started."
+    )
